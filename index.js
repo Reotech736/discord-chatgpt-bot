@@ -17,6 +17,25 @@ const openai = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
 });
 
+const DEFAULT_MODEL = 'gpt-4o-mini';
+const MODEL_CHOICES = [
+  { name: 'gpt-5.4（最新・高品質）', value: 'gpt-5.4' },
+  { name: 'gpt-5.4-mini（最新・軽量）', value: 'gpt-5.4-mini' },
+  { name: 'gpt-5.4-nano（最新・最安）', value: 'gpt-5.4-nano' },
+  { name: 'gpt-5（高品質）', value: 'gpt-5' },
+  { name: 'gpt-5-mini（軽量）', value: 'gpt-5-mini' },
+  { name: 'gpt-5-nano（最安）', value: 'gpt-5-nano' },
+  { name: 'gpt-4.1（高品質・旧世代）', value: 'gpt-4.1' },
+  { name: 'gpt-4.1-mini（軽量・旧世代）', value: 'gpt-4.1-mini' },
+  { name: 'gpt-4.1-nano（最安・旧世代）', value: 'gpt-4.1-nano' },
+  { name: 'gpt-4o（高品質・安定）', value: 'gpt-4o' },
+  { name: 'gpt-4o-mini（速い・軽い）', value: 'gpt-4o-mini' },
+  { name: 'o3（推論最重視）', value: 'o3' },
+  { name: 'o4-mini（推論・低コスト）', value: 'o4-mini' },
+  { name: 'o3-mini（推論強い）', value: 'o3-mini' },
+];
+const ALLOWED_MODELS = new Set(MODEL_CHOICES.map((m) => m.value));
+
 // ───────────────────────────────────────────
 // 設定ファイル（model, history）
 // ───────────────────────────────────────────
@@ -35,6 +54,25 @@ function loadSettings() {
 
 function saveSettings() {
   fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2), 'utf8');
+}
+
+function ensureSettingsForKey(key) {
+  let changed = false;
+
+  if (!settings[key] || typeof settings[key] !== 'object') {
+    settings[key] = {};
+    changed = true;
+  }
+  if (!ALLOWED_MODELS.has(settings[key].model)) {
+    settings[key].model = DEFAULT_MODEL;
+    changed = true;
+  }
+  if (typeof settings[key].history !== 'boolean') {
+    settings[key].history = true;
+    changed = true;
+  }
+
+  if (changed) saveSettings();
 }
 
 loadSettings();
@@ -117,13 +155,7 @@ client.once('clientReady', async () => {
           type: 3,
           description: 'モデル名',
           required: true,
-          choices: [
-            { name: 'gpt-4o-mini（速い・軽い）', value: 'gpt-4o-mini' },
-            { name: 'gpt-4o（高品質）', value: 'gpt-4o' },
-            { name: 'gpt-5（最新・高品質）', value: 'gpt-5' },
-            { name: 'gpt-5-mini（最新・軽量）', value: 'gpt-5-mini' },
-            { name: 'o3-mini（推論強い）', value: 'o3-mini' },
-          ],
+          choices: MODEL_CHOICES,
         },
       ],
     },
@@ -176,11 +208,14 @@ client.on('interactionCreate', async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
 
   const key = interaction.guildId ? interaction.guildId : `DM_${interaction.user.id}`;
-  if (!settings[key]) settings[key] = { model: 'gpt-4o-mini', history: true };
+  ensureSettingsForKey(key);
 
   // /ai_chat_model
   if (interaction.commandName === 'ai_chat_model') {
     const name = interaction.options.getString('name');
+    if (!ALLOWED_MODELS.has(name)) {
+      return interaction.reply({ content: 'そのモデルは選択できません', flags: 64 });
+    }
     settings[key].model = name;
     saveSettings();
     return interaction.reply({ content: `モデルを **${name}** に設定しました`, flags: 64 });
@@ -237,7 +272,7 @@ client.on('messageCreate', async (message) => {
   const rawUserMessage = message.content.replace(/<@!?\d+>/g, '').trim();
   const key = message.guild ? message.guild.id : `DM_${message.author.id}`;
 
-  if (!settings[key]) settings[key] = { model: 'gpt-4o-mini', history: true };
+  ensureSettingsForKey(key);
 
   const model = settings[key].model;
   const useHistory = settings[key].history;

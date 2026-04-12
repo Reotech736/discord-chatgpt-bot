@@ -1,0 +1,12 @@
+services:
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: discord-chatgpt-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./settings.json:/app/settings.json
+      - ./workspace:/app/workspace

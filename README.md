@@ -5,7 +5,7 @@ ChatGPT API（OpenAI API）を使った Discord ボットです。
 
 - 会話の履歴 ON/OFF 切り替え
 - URL の本文取得 ＋ 要約（function calling）
-- モデル切り替え（gpt-4o / gpt-4o-mini / gpt-5 / gpt-5-mini / o3-mini）
+- モデル切り替え（GPT-5.4 系 / GPT-5 系 / GPT-4.1 系 / GPT-4o 系 / o 系）
 - トークン使用量の集計・リセット
 
 などの機能を備えています。
@@ -78,6 +78,32 @@ OPENAI_API_KEY=your_openai_api_key
 
 ## 起動方法
 
+### Docker Compose で起動（推奨）
+
+`compose.yaml` を同梱しているため、以下でビルドと起動ができます。
+
+```bash
+docker compose up -d --build
+```
+
+ログ確認：
+
+```bash
+docker compose logs -f bot
+```
+
+停止：
+
+```bash
+docker compose down
+```
+
+`settings.json` と `workspace/` はホスト側をマウントしているため、コンテナを再作成しても内容は保持されます。
+
+---
+
+### Node.js で直接起動
+
 ```bash
 npm start
 ```
@@ -146,13 +172,30 @@ node index.js
 
 選べるモデル：
 
+* `gpt-5.4（最新・高品質）`
+* `gpt-5.4-mini（最新・軽量）`
+* `gpt-5.4-nano（最新・最安）`
+* `gpt-5（高品質）`
+* `gpt-5-mini（軽量）`
+* `gpt-5-nano（最安）`
+* `gpt-4.1（高品質・旧世代）`
+* `gpt-4.1-mini（軽量・旧世代）`
+* `gpt-4.1-nano（最安・旧世代）`
+* `gpt-4o（高品質・安定）`
 * `gpt-4o-mini（速い・軽い）`
-* `gpt-4o（高品質）`
-* `gpt-5（最新・高品質）`
-* `gpt-5-mini（最新・軽量）`
+* `o3（推論最重視）`
+* `o4-mini（推論・低コスト）`
 * `o3-mini（推論強い）`
 
 ※ 内部的には `value`（モデル名）が API に送られます。
+※ 利用可否は OpenAI アカウントの権限・リージョン・契約状況に依存します。未開放モデルを選ぶと API エラーになります。
+
+### 新しいモデルを使うときの構成変更について
+
+この Bot は `chat.completions.create` を使っているため、**Chat Completions 対応モデルであれば `.env` や `settings.json` の構成変更は不要**です。  
+必要なのは `/ai_chat_model` でモデルを選ぶことだけです。
+
+一方で、Responses API 専用モデルを使いたい場合は、`index.js` の OpenAI 呼び出し部分を `responses.create` ベースへ変更する必要があります。
 
 ---
 
