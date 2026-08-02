@@ -1,5 +1,5 @@
 # ベースは LTS の Node.js
-FROM node:18-slim
+FROM node:24-slim
 
 # コンテナ内の作業ディレクトリ
 WORKDIR /app

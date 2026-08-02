@@ -7,6 +7,17 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
     volumes:
-      - ./settings.json:/app/settings.json
-      - ./workspace:/app/workspace
+      - type: bind
+        source: ./settings.json
+        target: /app/settings.json
+        bind:
+          create_host_path: false

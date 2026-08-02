@@ -1,425 +1,316 @@
 require('dotenv').config();
-const fs = require('fs');
-const path = require('path');
-const fetch = require('node-fetch');
-const { Client, GatewayIntentBits } = require('discord.js');
+
+const crypto = require('node:crypto');
+const {
+  Client,
+  GatewayIntentBits,
+  MessageFlags,
+  Partials,
+} = require('discord.js');
 const OpenAI = require('openai');
+const {
+  CONTEXT_MODES,
+  MODEL_CHOICES,
+  SettingsStore,
+} = require('./src/settings');
+const {
+  buildDiscordInput,
+  getRawUserMessage,
+  RECENT_CONTEXT_LIMIT,
+  RECENT_CONTEXT_MAX_AGE_MINUTES,
+} = require('./src/discord-context');
+const { createAssistantResponse } = require('./src/openai-responses');
+const { fetchUrlContent } = require('./src/url-fetch');
+
+const requiredEnvironmentVariables = ['DISCORD_TOKEN', 'OPENAI_API_KEY'];
+const missingEnvironmentVariables = requiredEnvironmentVariables.filter(
+  (name) => !process.env[name],
+);
+
+if (missingEnvironmentVariables.length > 0) {
+  throw new Error(
+    `必須の環境変数が設定されていません: ${missingEnvironmentVariables.join(', ')}`,
+  );
+}
 
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.DirectMessages,
     GatewayIntentBits.MessageContent,
   ],
+  partials: [Partials.Channel],
 });
 
-const openai = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-});
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+const settingsStore = new SettingsStore();
 
-const DEFAULT_MODEL = 'gpt-4o-mini';
-const MODEL_CHOICES = [
-  { name: 'gpt-5.4（最新・高品質）', value: 'gpt-5.4' },
-  { name: 'gpt-5.4-mini（最新・軽量）', value: 'gpt-5.4-mini' },
-  { name: 'gpt-5.4-nano（最新・最安）', value: 'gpt-5.4-nano' },
-  { name: 'gpt-5（高品質）', value: 'gpt-5' },
-  { name: 'gpt-5-mini（軽量）', value: 'gpt-5-mini' },
-  { name: 'gpt-5-nano（最安）', value: 'gpt-5-nano' },
-  { name: 'gpt-4.1（高品質・旧世代）', value: 'gpt-4.1' },
-  { name: 'gpt-4.1-mini（軽量・旧世代）', value: 'gpt-4.1-mini' },
-  { name: 'gpt-4.1-nano（最安・旧世代）', value: 'gpt-4.1-nano' },
-  { name: 'gpt-4o（高品質・安定）', value: 'gpt-4o' },
-  { name: 'gpt-4o-mini（速い・軽い）', value: 'gpt-4o-mini' },
-  { name: 'o3（推論最重視）', value: 'o3' },
-  { name: 'o4-mini（推論・低コスト）', value: 'o4-mini' },
-  { name: 'o3-mini（推論強い）', value: 'o3-mini' },
-];
-const ALLOWED_MODELS = new Set(MODEL_CHOICES.map((m) => m.value));
-
-// ───────────────────────────────────────────
-// 設定ファイル（model, history）
-// ───────────────────────────────────────────
-const SETTINGS_FILE = path.join(__dirname, 'settings.json');
-let settings = {};
-
-function loadSettings() {
-  try {
-    if (fs.existsSync(SETTINGS_FILE)) {
-      settings = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8') || '{}');
-    }
-  } catch {
-    settings = {};
-  }
-}
-
-function saveSettings() {
-  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2), 'utf8');
-}
-
-function ensureSettingsForKey(key) {
-  let changed = false;
-
-  if (!settings[key] || typeof settings[key] !== 'object') {
-    settings[key] = {};
-    changed = true;
-  }
-  if (!ALLOWED_MODELS.has(settings[key].model)) {
-    settings[key].model = DEFAULT_MODEL;
-    changed = true;
-  }
-  if (typeof settings[key].history !== 'boolean') {
-    settings[key].history = true;
-    changed = true;
-  }
-
-  if (changed) saveSettings();
-}
-
-loadSettings();
-
-// ───────────────────────────────────────────
-// 会話履歴（Guild/DM単位）
-// ───────────────────────────────────────────
-const conversationHistory = {};
-
-// ───────────────────────────────────────────
-// トークン消費統計（Bot 全体）
-// ───────────────────────────────────────────
-let tokenStats = {
-  total_tokens: 0,
-  prompt_tokens: 0,
-  completion_tokens: 0
+const tokenStats = {
+  totalTokens: 0,
+  inputTokens: 0,
+  outputTokens: 0,
 };
 
-// トークン統計リセット
 function resetTokenStats() {
-  tokenStats = {
-    total_tokens: 0,
-    prompt_tokens: 0,
-    completion_tokens: 0
-  };
+  tokenStats.totalTokens = 0;
+  tokenStats.inputTokens = 0;
+  tokenStats.outputTokens = 0;
 }
 
-// ───────────────────────────────────────────
-// 長文分割
-// ───────────────────────────────────────────
-function splitMessage(text) {
+function recordUsage(usage) {
+  if (!usage) return;
+
+  tokenStats.totalTokens += usage.total_tokens || 0;
+  tokenStats.inputTokens += usage.input_tokens || 0;
+  tokenStats.outputTokens += usage.output_tokens || 0;
+
+  console.log(
+    `使用トークン: total=${usage.total_tokens || 0} ` +
+      `input=${usage.input_tokens || 0} output=${usage.output_tokens || 0}`,
+  );
+}
+
+function getSettingsKey(source) {
+  return source.guildId || `DM_${source.user?.id || source.author.id}`;
+}
+
+function createSafetyIdentifier(userId) {
+  return crypto.createHash('sha256').update(`discord:${userId}`).digest('hex');
+}
+
+function splitMessage(text, maxLength = 1900) {
   const chunks = [];
-  while (text.length > 1900) {
-    chunks.push(text.slice(0, 1900));
-    text = text.slice(1900);
+  let remaining = text;
+
+  while (remaining.length > maxLength) {
+    let splitAt = remaining.lastIndexOf('\n', maxLength);
+    if (splitAt < Math.floor(maxLength * 0.6)) splitAt = maxLength;
+    chunks.push(remaining.slice(0, splitAt));
+    remaining = remaining.slice(splitAt).replace(/^\n/, '');
   }
-  chunks.push(text);
+
+  if (remaining) chunks.push(remaining);
   return chunks;
 }
 
-// ───────────────────────────────────────────
-// URL → 本文取得関数（function-calling）
-// ───────────────────────────────────────────
-async function fetch_url_content(url) {
-  try {
-    const res = await fetch(url, {
-      headers: { "User-Agent": "Mozilla/5.0" }
+function startTyping(channel) {
+  channel.sendTyping().catch((error) => {
+    console.error('入力中表示の送信に失敗しました:', error);
+  });
+
+  const timer = setInterval(() => {
+    channel.sendTyping().catch(() => {});
+  }, 8_000);
+
+  return () => clearInterval(timer);
+}
+
+const commands = [
+  {
+    name: 'ai_chat_model',
+    description: 'AIモデルを選択します',
+    options: [
+      {
+        name: 'name',
+        type: 3,
+        description: 'モデル名',
+        required: true,
+        choices: MODEL_CHOICES,
+      },
+    ],
+  },
+  {
+    name: 'ai_chat_context_mode',
+    description: 'Discordの会話文脈をどこまで参照するか設定します',
+    options: [
+      {
+        name: 'mode',
+        type: 3,
+        description: '文脈モード',
+        required: true,
+        choices: [
+          { name: 'recent（直近の会話）', value: 'recent' },
+          { name: 'replies（返信チェーン）', value: 'replies' },
+          { name: 'off（返信先のみ）', value: 'off' },
+        ],
+      },
+    ],
+  },
+  {
+    name: 'ai_chat_context_status',
+    description: '現在のモデルと文脈設定を表示します',
+  },
+  {
+    name: 'ai_chat_token_usage',
+    description: 'Bot起動後のトークン使用量を表示します',
+  },
+  {
+    name: 'ai_chat_token_reset',
+    description: 'トークン使用量の統計をリセットします',
+  },
+];
+
+client.once('clientReady', () => {
+  console.log(`ログイン成功: ${client.user.tag}`);
+  client.application.commands
+    .set(commands)
+    .then(() => console.log('全コマンド登録完了'))
+    .catch((error) => console.error('コマンド登録に失敗しました:', error));
+});
+
+async function handleInteraction(interaction) {
+  if (!interaction.isChatInputCommand()) return;
+
+  const key = getSettingsKey(interaction);
+  const currentSettings = settingsStore.get(key);
+
+  if (interaction.commandName === 'ai_chat_model') {
+    const model = interaction.options.getString('name', true);
+    if (!MODEL_CHOICES.some((choice) => choice.value === model)) {
+      await interaction.reply({
+        content: 'そのモデルは選択できません',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    settingsStore.update(key, { model });
+    await interaction.reply({
+      content: `モデルを **${model}** に設定しました`,
+      flags: MessageFlags.Ephemeral,
     });
-    const html = await res.text();
+    return;
+  }
 
-    const text = html
-      .replace(/<script[\s\S]*?<\/script>/g, '')
-      .replace(/<style[\s\S]*?<\/style>/g, '')
-      .replace(/<[^>]+>/g, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 5000);
+  if (interaction.commandName === 'ai_chat_context_mode') {
+    const contextMode = interaction.options.getString('mode', true);
+    if (!CONTEXT_MODES.has(contextMode)) {
+      await interaction.reply({
+        content: 'その文脈モードは選択できません',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
 
-    return text || "テキスト抽出に失敗しました。";
-  } catch (e) {
-    return `URL取得失敗: ${e.message}`;
+    settingsStore.update(key, { contextMode });
+    await interaction.reply({
+      content: `文脈モードを **${contextMode}** に設定しました`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'ai_chat_context_status') {
+    const contextDescription =
+      currentSettings.contextMode === 'recent'
+        ? `同じチャンネル／スレッドの直近${RECENT_CONTEXT_LIMIT}件（最大${RECENT_CONTEXT_MAX_AGE_MINUTES}分）`
+        : currentSettings.contextMode === 'replies'
+          ? 'Discordの返信チェーン'
+          : '現在の質問と直接の返信先のみ';
+
+    await interaction.reply({
+      content:
+        `**現在の設定**\n` +
+        `モデル: ${currentSettings.model}\n` +
+        `文脈モード: ${currentSettings.contextMode}\n` +
+        `参照範囲: ${contextDescription}`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'ai_chat_token_usage') {
+    await interaction.reply({
+      content:
+        `**トークン使用量（Bot起動後）**\n` +
+        `総トークン: ${tokenStats.totalTokens}\n` +
+        `入力: ${tokenStats.inputTokens}\n` +
+        `出力: ${tokenStats.outputTokens}`,
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  if (interaction.commandName === 'ai_chat_token_reset') {
+    resetTokenStats();
+    await interaction.reply({
+      content: 'トークン統計をリセットしました',
+      flags: MessageFlags.Ephemeral,
+    });
   }
 }
 
-// ───────────────────────────────────────────
-// Bot Ready
-// ───────────────────────────────────────────
-client.once('clientReady', async () => {
-  console.log(`ログイン成功: ${client.user.tag}`);
-
-  // set() は未使用コマンドを削除して古い候補を消す
-  await client.application.commands.set([
-    // /ai_chat_model
-    {
-      name: 'ai_chat_model',
-      description: 'AIモデルを選択します',
-      options: [
-        {
-          name: 'name',
-          type: 3,
-          description: 'モデル名',
-          required: true,
-          choices: MODEL_CHOICES,
-        },
-      ],
-    },
-    // /ai_chat_history_reset
-    {
-      name: 'ai_chat_history_reset',
-      description: '会話履歴をリセットします',
-    },
-    // /ai_chat_history_mode
-    {
-      name: 'ai_chat_history_mode',
-      description: '会話履歴の使用を on/off します',
-      options: [
-        {
-          name: 'mode',
-          type: 3,
-          description: 'on または off',
-          required: true,
-          choices: [
-            { name: 'on', value: 'on' },
-            { name: 'off', value: 'off' },
-          ],
-        },
-      ],
-    },
-    // /ai_chat_history_status
-    {
-      name: 'ai_chat_history_status',
-      description: '覚えている履歴を表示します',
-    },
-    // /ai_chat_token_usage
-    {
-      name: 'ai_chat_token_usage',
-      description: 'Bot起動後のトークン使用量を表示します',
-    },
-    // /ai_chat_token_reset
-    {
-      name: 'ai_chat_token_reset',
-      description: 'トークン使用量の統計をリセットします',
-    },
-  ]);
-
-  console.log('全コマンド登録完了');
+client.on('interactionCreate', (interaction) => {
+  handleInteraction(interaction).catch(async (error) => {
+    console.error('スラッシュコマンド処理に失敗しました:', error);
+    const response = {
+      content: 'コマンドの処理中にエラーが発生しました。',
+      flags: MessageFlags.Ephemeral,
+    };
+    if (interaction.replied || interaction.deferred) {
+      await interaction.followUp(response).catch(() => {});
+    } else {
+      await interaction.reply(response).catch(() => {});
+    }
+  });
 });
 
-// ───────────────────────────────────────────
-// Slash Command
-// ───────────────────────────────────────────
-client.on('interactionCreate', async (interaction) => {
-  if (!interaction.isChatInputCommand()) return;
-
-  const key = interaction.guildId ? interaction.guildId : `DM_${interaction.user.id}`;
-  ensureSettingsForKey(key);
-
-  // /ai_chat_model
-  if (interaction.commandName === 'ai_chat_model') {
-    const name = interaction.options.getString('name');
-    if (!ALLOWED_MODELS.has(name)) {
-      return interaction.reply({ content: 'そのモデルは選択できません', flags: 64 });
-    }
-    settings[key].model = name;
-    saveSettings();
-    return interaction.reply({ content: `モデルを **${name}** に設定しました`, flags: 64 });
-  }
-
-  // /ai_chat_history_reset
-  if (interaction.commandName === 'ai_chat_history_reset') {
-    conversationHistory[key] = [];
-    return interaction.reply({ content: '会話履歴をリセットしました', flags: 64 });
-  }
-
-  // /ai_chat_history_mode
-  if (interaction.commandName === 'ai_chat_history_mode') {
-    const mode = interaction.options.getString('mode');
-    settings[key].history = mode === 'on';
-    saveSettings();
-    return interaction.reply({ content: `履歴参照を **${mode}** に設定しました`, flags: 64 });
-  }
-
-  // /ai_chat_history_status
-  if (interaction.commandName === 'ai_chat_history_status') {
-    const hist = conversationHistory[key] || [];
-    if (hist.length === 0) {
-      return interaction.reply({ content: '履歴は空です', flags: 64 });
-    }
-    const out = hist.map((h, i) => `${i+1}. [${h.role}] ${h.content.slice(0,100)}...`).join('\n').slice(0,1900);
-    return interaction.reply({ content: `**履歴一覧**\n${out}`, flags: 64 });
-  }
-
-  // /ai_chat_token_usage
-  if (interaction.commandName === 'ai_chat_token_usage') {
-    const msg =
-      `**トークン使用量（起動後）**\n` +
-      `総トークン: ${tokenStats.total_tokens}\n` +
-      `プロンプト: ${tokenStats.prompt_tokens}\n` +
-      `生成: ${tokenStats.completion_tokens}`;
-    return interaction.reply({ content: msg, flags: 64 });
-  }
-
-  // /ai_chat_token_reset
-  if (interaction.commandName === 'ai_chat_token_reset') {
-    resetTokenStats();
-    return interaction.reply({ content: 'トークン統計をリセットしました', flags: 64 });
-  }
-});
-
-// ───────────────────────────────────────────
-// メッセージ応答（function-calling）
-// ───────────────────────────────────────────
 client.on('messageCreate', async (message) => {
   if (message.author.bot) return;
-  if (!message.mentions.has(client.user) && !message.channel.isDMBased()) return;
-
-  const rawUserMessage = message.content.replace(/<@!?\d+>/g, '').trim();
-  const key = message.guild ? message.guild.id : `DM_${message.author.id}`;
-
-  ensureSettingsForKey(key);
-
-  const model = settings[key].model;
-  const useHistory = settings[key].history;
-
-  if (!conversationHistory[key]) conversationHistory[key] = [];
-
-  // 返信元（引用メッセージ）の取得
-  let repliedContent = null;
-  if (message.reference?.messageId) {
-    try {
-      const replied = await message.fetchReference();
-      if (replied && replied.content) {
-        repliedContent = replied.content;
-      }
-    } catch (err) {
-      console.error('引用メッセージ取得に失敗しました:', err);
-    }
+  if (!message.channel.isDMBased() && !message.mentions.users.has(client.user.id)) {
+    return;
   }
 
-  // OpenAI に渡す user コンテンツを組み立て
-  let userContentForOpenAI;
-  if (repliedContent) {
-    // 返信元メッセージがある場合：引用＋質問をセットで渡す
-    userContentForOpenAI =
-      '以下の Discord メッセージの内容や意図が分かりにくいので、' +
-      '分かりやすく説明・要約・補足をしてください。\n' +
-      '必要に応じて、私の質問にも答えてください。\n\n' +
-      '--- 引用メッセージ ---\n' +
-      repliedContent + '\n' +
-      '----------------------\n\n' +
-      (rawUserMessage
-        ? `私からの質問: ${rawUserMessage}`
-        : '私からの追加の質問は特にありませんが、この内容を噛み砕いて説明してください。');
-  } else {
-    // 通常のメッセージ
-    userContentForOpenAI = rawUserMessage;
+  const rawUserMessage = getRawUserMessage(message.content, client.user.id);
+  if (!rawUserMessage && !message.reference?.messageId) {
+    await message.reply({
+      content: '質問を書いてメンションするか、対象メッセージに返信してください。',
+      allowedMentions: { parse: [], repliedUser: false },
+    });
+    return;
   }
 
-  // 会話履歴に追加（保存するのも組み立て済みの方）
-  conversationHistory[key].push({ role: 'user', content: userContentForOpenAI });
+  const key = getSettingsKey(message);
+  const currentSettings = settingsStore.get(key);
+  const stopTyping = startTyping(message.channel);
 
   try {
-    await message.channel.sendTyping();
-
-    const tools = [
-      {
-        type: "function",
-        function: {
-          name: "fetch_url",
-          description: "URL の本文を取得する",
-          parameters: {
-            type: "object",
-            properties: { url: { type: "string" } },
-            required: ["url"]
-          }
-        }
-      }
-    ];
-
-    const historyToSend = useHistory ? conversationHistory[key].slice(-10) : [];
-
-    // ──────────────────────────────────────
-    // ① function-call を含む最初の呼び出し
-    // ──────────────────────────────────────
-    const first = await openai.chat.completions.create({
-      model,
-      messages: [
-        { role: "system", content: "あなたは役立つアシスタントです。" },
-        ...historyToSend,
-        { role: "user", content: userContentForOpenAI }
-      ],
-      tools,
-      max_completion_tokens: 1500
+    const input = await buildDiscordInput(message, {
+      botUserId: client.user.id,
+      contextMode: currentSettings.contextMode,
     });
 
-    // トークン記録
-    const u1 = first.usage;
-    tokenStats.total_tokens += u1.total_tokens;
-    tokenStats.prompt_tokens += u1.prompt_tokens;
-    tokenStats.completion_tokens += u1.completion_tokens;
-
-    console.log(`使用トークン(1st): ${u1.total_tokens}`);
-
-    const msg = first.choices[0].message;
-
-    // ──────────────────────────────────────
-    // ② function-call 要求がある場合
-    // ──────────────────────────────────────
-    if (msg.tool_calls && msg.tool_calls.length > 0) {
-      const tool = msg.tool_calls[0];
-
-      if (tool.function.name === "fetch_url") {
-        const args = JSON.parse(tool.function.arguments);
-
-        const result = await fetch_url_content(args.url);
-
-        // ──────────────────────────────────────
-        // ③ 関数結果を渡して最終回答生成
-        // ──────────────────────────────────────
-        const second = await openai.chat.completions.create({
-          model,
-          messages: [
-            { role: "system", content: "あなたは役立つアシスタントです。" },
-            ...historyToSend,
-            { role: "user", content: userContentForOpenAI },
-            msg,
-            {
-              role: "tool",
-              tool_call_id: tool.id,
-              content: result
-            }
-          ],
-          max_completion_tokens: 1500
-        });
-
-        const u2 = second.usage;
-        tokenStats.total_tokens += u2.total_tokens;
-        tokenStats.prompt_tokens += u2.prompt_tokens;
-        tokenStats.completion_tokens += u2.completion_tokens;
-
-        console.log(`使用トークン(2nd): ${u2.total_tokens}`);
-
-        const final = second.choices[0].message.content;
-
-        conversationHistory[key].push({ role: "assistant", content: final });
-
-        for (const chunk of splitMessage(final)) {
-          await message.reply(chunk);
-        }
-        return;
-      }
-    }
-
-    // ──────────────────────────────────────
-    // ③ 通常回答
-    // ──────────────────────────────────────
-    const reply = msg.content;
-    conversationHistory[key].push({ role: "assistant", content: reply });
+    const reply = await createAssistantResponse({
+      client: openai,
+      model: currentSettings.model,
+      input,
+      safetyIdentifier: createSafetyIdentifier(message.author.id),
+      executeFetchUrl: fetchUrlContent,
+      onUsage: recordUsage,
+    });
 
     for (const chunk of splitMessage(reply)) {
-      await message.reply(chunk);
+      await message.reply({
+        content: chunk,
+        allowedMentions: { parse: [], repliedUser: false },
+      });
     }
-
-  } catch (e) {
-    console.error(e);
-    message.reply("エラーが発生しました");
+  } catch (error) {
+    console.error('メッセージ処理に失敗しました:', error);
+    await message
+      .reply({
+        content: '応答の生成中にエラーが発生しました。時間をおいて再度お試しください。',
+        allowedMentions: { parse: [], repliedUser: false },
+      })
+      .catch(() => {});
+  } finally {
+    stopTyping();
   }
+});
+
+client.on('error', (error) => {
+  console.error('Discordクライアントエラー:', error);
 });
 
 client.login(process.env.DISCORD_TOKEN);
