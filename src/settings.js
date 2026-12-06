@@ -22,6 +22,9 @@ function normalizeSettings(value) {
 
   return {
     model: ALLOWED_MODELS.has(source.model) ? source.model : DEFAULT_MODEL,
+    ...(typeof source.autoReply === 'boolean' ? { autoReply: source.autoReply } : {}),
+    ...(typeof source.codexModel === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/.test(source.codexModel)
+      ? { codexModel: source.codexModel } : {}),
     contextMode: CONTEXT_MODES.has(source.contextMode)
       ? source.contextMode
       : legacyContextMode || DEFAULT_CONTEXT_MODE,
@@ -74,6 +77,16 @@ class SettingsStore {
     });
     this.save();
     return { ...this.settings[key] };
+  }
+
+  getThreadAutoReply(threadId) {
+    const value = this.settings[`THREAD_${threadId}`]?.autoReply;
+    return typeof value === 'boolean' ? value : undefined;
+  }
+
+  setThreadAutoReply(threadId, enabled) {
+    if (typeof enabled !== 'boolean') throw new Error('自動応答には真偽値を指定してください');
+    this.update(`THREAD_${threadId}`, { autoReply: enabled });
   }
 }
 

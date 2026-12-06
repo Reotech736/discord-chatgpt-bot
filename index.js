@@ -18,11 +18,23 @@ const {
   getRawUserMessage,
   RECENT_CONTEXT_LIMIT,
   RECENT_CONTEXT_MAX_AGE_MINUTES,
+  THREAD_CONTEXT_LIMIT,
+  THREAD_MAX_CONTEXT_CHARACTERS,
 } = require('./src/discord-context');
 const { createAssistantResponse } = require('./src/openai-responses');
 const { fetchUrlContent } = require('./src/url-fetch');
+const { AccessControl } = require('./src/access-control');
+const { createCodexClient, createCodexResponse } = require('./src/codex-responses');
+const { getCodexModelChoices, resolveCodexModel } = require('./src/codex-models');
+const { parseForumIds, getForumThreadPolicy } = require('./src/forum-policy');
 
-const requiredEnvironmentVariables = ['DISCORD_TOKEN', 'OPENAI_API_KEY'];
+const backend = process.env.AI_BACKEND || 'codex';
+if (!['codex', 'openai'].includes(backend)) throw new Error('AI_BACKEND は codex または openai を指定してください');
+const accessControl = new AccessControl();
+const modelChoices = backend === 'codex' ? getCodexModelChoices() : MODEL_CHOICES;
+const forumIds = parseForumIds(process.env.AUTO_REPLY_FORUM_IDS);
+const requiredEnvironmentVariables = backend === 'openai'
+  ? ['DISCORD_TOKEN', 'OPENAI_API_KEY'] : ['DISCORD_TOKEN', 'CODEX_HOME'];
 const missingEnvironmentVariables = requiredEnvironmentVariables.filter(
   (name) => !process.env[name],
 );
@@ -43,7 +55,9 @@ const client = new Client({
   partials: [Partials.Channel],
 });
 
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+const openai = backend === 'openai' ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) : null;
+let codexClient;
+let codexBusy = false;
 const settingsStore = new SettingsStore();
 
 const tokenStats = {
@@ -108,6 +122,11 @@ function startTyping(channel) {
 
 const commands = [
   {
+    name: 'ai_chat_auto_reply',
+    description: 'このフォーラムスレッドでの自動応答を切り替えます',
+    options: [{ name: 'enabled', type: 5, description: 'オン: メンション不要／オフ: メンション時のみ', required: true }],
+  },
+  {
     name: 'ai_chat_model',
     description: 'AIモデルを選択します',
     options: [
@@ -116,7 +135,7 @@ const commands = [
         type: 3,
         description: 'モデル名',
         required: true,
-        choices: MODEL_CHOICES,
+        choices: modelChoices,
       },
     ],
   },
@@ -161,13 +180,34 @@ client.once('clientReady', () => {
 
 async function handleInteraction(interaction) {
   if (!interaction.isChatInputCommand()) return;
+  if (!accessControl.allows(interaction.user.id)) {
+    await interaction.reply({ content: 'このBotは本人専用です。', flags: MessageFlags.Ephemeral });
+    return;
+  }
 
   const key = getSettingsKey(interaction);
   const currentSettings = settingsStore.get(key);
+  const forumPolicy = getForumThreadPolicy(interaction.channel, settingsStore, forumIds);
+
+  if (interaction.commandName === 'ai_chat_auto_reply') {
+    if (!forumPolicy) {
+      await interaction.reply({ content: '対象フォーラム内のスレッドで実行してください。', flags: MessageFlags.Ephemeral });
+      return;
+    }
+    const enabled = interaction.options.getBoolean('enabled', true);
+    settingsStore.setThreadAutoReply(interaction.channel.id, enabled);
+    await interaction.reply({
+      content: enabled
+        ? 'このスレッドの自動応答をオンにしました。本人の投稿にメンションなしで応答します。'
+        : 'このスレッドの自動応答をオフにしました。メンションされたときだけ応答します。',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
 
   if (interaction.commandName === 'ai_chat_model') {
     const model = interaction.options.getString('name', true);
-    if (!MODEL_CHOICES.some((choice) => choice.value === model)) {
+    if (!modelChoices.some((choice) => choice.value === model)) {
       await interaction.reply({
         content: 'そのモデルは選択できません',
         flags: MessageFlags.Ephemeral,
@@ -175,9 +215,10 @@ async function handleInteraction(interaction) {
       return;
     }
 
-    settingsStore.update(key, { model });
+    settingsStore.update(key, backend === 'codex' ? { codexModel: model } : { model });
+    const modelName = modelChoices.find((choice) => choice.value === model).name;
     await interaction.reply({
-      content: `モデルを **${model}** に設定しました`,
+      content: `モデルを **${modelName}** に設定しました。次の質問から適用されます。`,
       flags: MessageFlags.Ephemeral,
     });
     return;
@@ -195,15 +236,17 @@ async function handleInteraction(interaction) {
 
     settingsStore.update(key, { contextMode });
     await interaction.reply({
-      content: `文脈モードを **${contextMode}** に設定しました`,
+      content: `文脈モードを **${contextMode}** に設定しました` +
+        (forumPolicy ? '。このフォーラムではスレッド内の直近100件の参照が優先されます。' : ''),
       flags: MessageFlags.Ephemeral,
     });
     return;
   }
 
   if (interaction.commandName === 'ai_chat_context_status') {
-    const contextDescription =
-      currentSettings.contextMode === 'recent'
+    const contextDescription = forumPolicy
+      ? `このスレッドの直近${THREAD_CONTEXT_LIMIT}件・時間制限なし（最大約${THREAD_MAX_CONTEXT_CHARACTERS.toLocaleString()}文字）`
+      : currentSettings.contextMode === 'recent'
         ? `同じチャンネル／スレッドの直近${RECENT_CONTEXT_LIMIT}件（最大${RECENT_CONTEXT_MAX_AGE_MINUTES}分）`
         : currentSettings.contextMode === 'replies'
           ? 'Discordの返信チェーン'
@@ -212,8 +255,10 @@ async function handleInteraction(interaction) {
     await interaction.reply({
       content:
         `**現在の設定**\n` +
-        `モデル: ${currentSettings.model}\n` +
-        `文脈モード: ${currentSettings.contextMode}\n` +
+        `接続先: ${backend}\n` +
+        `モデル: ${backend === 'codex' ? resolveCodexModel(currentSettings) || 'Codex既定' : currentSettings.model}\n` +
+        `自動応答: ${forumPolicy?.autoReply ? 'オン（このスレッド）' : 'オフ（メンション／DMで応答）'}\n` +
+        `文脈モード: ${forumPolicy ? 'スレッド履歴' : currentSettings.contextMode}\n` +
         `参照範囲: ${contextDescription}`,
       flags: MessageFlags.Ephemeral,
     });
@@ -258,7 +303,9 @@ client.on('interactionCreate', (interaction) => {
 
 client.on('messageCreate', async (message) => {
   if (message.author.bot) return;
-  if (!message.channel.isDMBased() && !message.mentions.users.has(client.user.id)) {
+  if (!accessControl.allows(message.author.id)) return;
+  const forumPolicy = getForumThreadPolicy(message.channel, settingsStore, forumIds);
+  if (!message.channel.isDMBased() && !message.mentions.users.has(client.user.id) && !forumPolicy?.autoReply) {
     return;
   }
 
@@ -273,15 +320,26 @@ client.on('messageCreate', async (message) => {
 
   const key = getSettingsKey(message);
   const currentSettings = settingsStore.get(key);
+  if (backend === 'codex' && codexBusy) {
+    await message.reply({ content: '前の質問に回答中です。回答後にもう一度送ってください。', allowedMentions: { parse: [] } });
+    return;
+  }
+  if (backend === 'codex') codexBusy = true;
   const stopTyping = startTyping(message.channel);
 
   try {
     const input = await buildDiscordInput(message, {
       botUserId: client.user.id,
-      contextMode: currentSettings.contextMode,
+      contextMode: forumPolicy ? 'thread' : currentSettings.contextMode,
     });
 
-    const reply = await createAssistantResponse({
+    const reply = backend === 'codex' ? await createCodexResponse({
+      client: await (codexClient ||= createCodexClient().catch((error) => { codexClient = null; throw error; })),
+      model: resolveCodexModel(currentSettings),
+      input,
+      executeFetchUrl: fetchUrlContent,
+      onUsage: recordUsage,
+    }) : await createAssistantResponse({
       client: openai,
       model: currentSettings.model,
       input,
@@ -297,14 +355,18 @@ client.on('messageCreate', async (message) => {
       });
     }
   } catch (error) {
-    console.error('メッセージ処理に失敗しました:', error);
+    // SDK の生エラーには応答本文やヘッダーが含まれ得るため出力しない。
+    console.error('メッセージ処理に失敗しました:', error.name, error.code || '');
     await message
       .reply({
-        content: '応答の生成中にエラーが発生しました。時間をおいて再度お試しください。',
+        content: backend === 'codex'
+          ? 'Codexの応答を取得できませんでした。ログイン状態・利用上限を確認してください。APIへの切り替えは行っていません。'
+          : '応答の生成中にエラーが発生しました。時間をおいて再度お試しください。',
         allowedMentions: { parse: [], repliedUser: false },
       })
       .catch(() => {});
   } finally {
+    if (backend === 'codex') codexBusy = false;
     stopTyping();
   }
 });

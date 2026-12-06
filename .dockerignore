@@ -5,3 +5,6 @@ node_modules
 npm-debug.log*
 settings.json
 workspace
+config/allowed-users.json
+.codex-bot
+WORK_LOG*

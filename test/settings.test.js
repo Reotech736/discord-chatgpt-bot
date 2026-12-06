@@ -47,3 +47,19 @@ test('設定をJSONファイルへ保存して再読込できる', (t) => {
   });
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
 });
+
+test('CodexモデルをAPI設定と分けて永続化し、他のサーバーへ影響しない', (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-codex-settings-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'settings.json');
+  const store = new SettingsStore(file);
+  store.update('guild-1', { codexModel: 'gpt-6-luna' });
+  store.update('guild-1', { contextMode: 'replies' });
+  const restored = new SettingsStore(file);
+  assert.equal(restored.get('guild-1').codexModel, 'gpt-6-luna');
+  assert.equal(restored.get('guild-1').model, DEFAULT_MODEL);
+  assert.equal(restored.get('guild-1').contextMode, 'replies');
+  assert.equal(restored.get('guild-2').codexModel, undefined);
+  assert.equal(restored.get('DM_personal').codexModel, undefined);
+  assert.equal(restored.update('guild-1', { codexModel: 'default' }).codexModel, 'default');
+});
