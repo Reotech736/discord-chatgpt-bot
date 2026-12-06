@@ -7,6 +7,9 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      AI_BACKEND: ${AI_BACKEND:-codex}
+      CODEX_HOME: /home/node/.codex
     init: true
     read_only: true
     security_opt:
@@ -16,8 +19,20 @@ services:
     tmpfs:
       - /tmp
     volumes:
+      - type: volume
+        source: codex_home
+        target: /home/node/.codex
+      - type: bind
+        source: ./config
+        target: /app/config
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ./settings.json
         target: /app/settings.json
         bind:
           create_host_path: false
+
+volumes:
+  codex_home:

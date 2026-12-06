@@ -21,8 +21,14 @@ const {
 } = require('./src/discord-context');
 const { createAssistantResponse } = require('./src/openai-responses');
 const { fetchUrlContent } = require('./src/url-fetch');
+const { AccessControl } = require('./src/access-control');
+const { createCodexClient, createCodexResponse } = require('./src/codex-responses');
 
-const requiredEnvironmentVariables = ['DISCORD_TOKEN', 'OPENAI_API_KEY'];
+const backend = process.env.AI_BACKEND || 'codex';
+if (!['codex', 'openai'].includes(backend)) throw new Error('AI_BACKEND は codex または openai を指定してください');
+const accessControl = new AccessControl();
+const requiredEnvironmentVariables = backend === 'openai'
+  ? ['DISCORD_TOKEN', 'OPENAI_API_KEY'] : ['DISCORD_TOKEN', 'CODEX_HOME'];
 const missingEnvironmentVariables = requiredEnvironmentVariables.filter(
   (name) => !process.env[name],
 );
@@ -43,7 +49,9 @@ const client = new Client({
   partials: [Partials.Channel],
 });
 
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+const openai = backend === 'openai' ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) : null;
+let codexClient;
+let codexBusy = false;
 const settingsStore = new SettingsStore();
 
 const tokenStats = {
@@ -154,18 +162,26 @@ const commands = [
 client.once('clientReady', () => {
   console.log(`ログイン成功: ${client.user.tag}`);
   client.application.commands
-    .set(commands)
+    .set(backend === 'codex' ? commands.filter((command) => command.name !== 'ai_chat_model') : commands)
     .then(() => console.log('全コマンド登録完了'))
     .catch((error) => console.error('コマンド登録に失敗しました:', error));
 });
 
 async function handleInteraction(interaction) {
   if (!interaction.isChatInputCommand()) return;
+  if (!accessControl.allows(interaction.user.id)) {
+    await interaction.reply({ content: 'このBotは本人専用です。', flags: MessageFlags.Ephemeral });
+    return;
+  }
 
   const key = getSettingsKey(interaction);
   const currentSettings = settingsStore.get(key);
 
   if (interaction.commandName === 'ai_chat_model') {
+    if (backend === 'codex') {
+      await interaction.reply({ content: 'このBotはCodexのモデルを使用しています。', flags: MessageFlags.Ephemeral });
+      return;
+    }
     const model = interaction.options.getString('name', true);
     if (!MODEL_CHOICES.some((choice) => choice.value === model)) {
       await interaction.reply({
@@ -177,7 +193,7 @@ async function handleInteraction(interaction) {
 
     settingsStore.update(key, { model });
     await interaction.reply({
-      content: `モデルを **${model}** に設定しました`,
+      content: `モデルを **${model}** に設定しました。次の質問から適用されます。`,
       flags: MessageFlags.Ephemeral,
     });
     return;
@@ -212,7 +228,8 @@ async function handleInteraction(interaction) {
     await interaction.reply({
       content:
         `**現在の設定**\n` +
-        `モデル: ${currentSettings.model}\n` +
+        `接続先: ${backend}\n` +
+        `モデル: ${backend === 'codex' ? process.env.CODEX_MODEL || 'Codex既定' : currentSettings.model}\n` +
         `文脈モード: ${currentSettings.contextMode}\n` +
         `参照範囲: ${contextDescription}`,
       flags: MessageFlags.Ephemeral,
@@ -258,6 +275,7 @@ client.on('interactionCreate', (interaction) => {
 
 client.on('messageCreate', async (message) => {
   if (message.author.bot) return;
+  if (!accessControl.allows(message.author.id)) return;
   if (!message.channel.isDMBased() && !message.mentions.users.has(client.user.id)) {
     return;
   }
@@ -273,6 +291,11 @@ client.on('messageCreate', async (message) => {
 
   const key = getSettingsKey(message);
   const currentSettings = settingsStore.get(key);
+  if (backend === 'codex' && codexBusy) {
+    await message.reply({ content: '前の質問に回答中です。回答後にもう一度送ってください。', allowedMentions: { parse: [] } });
+    return;
+  }
+  if (backend === 'codex') codexBusy = true;
   const stopTyping = startTyping(message.channel);
 
   try {
@@ -281,7 +304,13 @@ client.on('messageCreate', async (message) => {
       contextMode: currentSettings.contextMode,
     });
 
-    const reply = await createAssistantResponse({
+    const reply = backend === 'codex' ? await createCodexResponse({
+      client: await (codexClient ||= createCodexClient().catch((error) => { codexClient = null; throw error; })),
+      model: process.env.CODEX_MODEL,
+      input,
+      executeFetchUrl: fetchUrlContent,
+      onUsage: recordUsage,
+    }) : await createAssistantResponse({
       client: openai,
       model: currentSettings.model,
       input,
@@ -297,14 +326,18 @@ client.on('messageCreate', async (message) => {
       });
     }
   } catch (error) {
-    console.error('メッセージ処理に失敗しました:', error);
+    // SDK の生エラーには応答本文やヘッダーが含まれ得るため出力しない。
+    console.error('メッセージ処理に失敗しました:', error.name, error.code || '');
     await message
       .reply({
-        content: '応答の生成中にエラーが発生しました。時間をおいて再度お試しください。',
+        content: backend === 'codex'
+          ? 'Codexの応答を取得できませんでした。ログイン状態・利用上限を確認してください。APIへの切り替えは行っていません。'
+          : '応答の生成中にエラーが発生しました。時間をおいて再度お試しください。',
         allowedMentions: { parse: [], repliedUser: false },
       })
       .catch(() => {});
   } finally {
+    if (backend === 'codex') codexBusy = false;
     stopTyping();
   }
 });
