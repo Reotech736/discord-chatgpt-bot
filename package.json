@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node index.js",
     "test": "node --test",
-    "check": "node --check index.js && node --check src/*.js"
+    "check": "node scripts/check-syntax.js"
   },
   "keywords": [],
   "author": "",
