@@ -5,3 +5,4 @@ workspace/
 settings.json
 config/allowed-users.json
 .codex-bot/
+/AGENTS.md
