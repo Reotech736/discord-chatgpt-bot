@@ -23,10 +23,12 @@ const { createAssistantResponse } = require('./src/openai-responses');
 const { fetchUrlContent } = require('./src/url-fetch');
 const { AccessControl } = require('./src/access-control');
 const { createCodexClient, createCodexResponse } = require('./src/codex-responses');
+const { getCodexModelChoices, resolveCodexModel } = require('./src/codex-models');
 
 const backend = process.env.AI_BACKEND || 'codex';
 if (!['codex', 'openai'].includes(backend)) throw new Error('AI_BACKEND は codex または openai を指定してください');
 const accessControl = new AccessControl();
+const modelChoices = backend === 'codex' ? getCodexModelChoices() : MODEL_CHOICES;
 const requiredEnvironmentVariables = backend === 'openai'
   ? ['DISCORD_TOKEN', 'OPENAI_API_KEY'] : ['DISCORD_TOKEN', 'CODEX_HOME'];
 const missingEnvironmentVariables = requiredEnvironmentVariables.filter(
@@ -124,7 +126,7 @@ const commands = [
         type: 3,
         description: 'モデル名',
         required: true,
-        choices: MODEL_CHOICES,
+        choices: modelChoices,
       },
     ],
   },
@@ -162,7 +164,7 @@ const commands = [
 client.once('clientReady', () => {
   console.log(`ログイン成功: ${client.user.tag}`);
   client.application.commands
-    .set(backend === 'codex' ? commands.filter((command) => command.name !== 'ai_chat_model') : commands)
+    .set(commands)
     .then(() => console.log('全コマンド登録完了'))
     .catch((error) => console.error('コマンド登録に失敗しました:', error));
 });
@@ -178,12 +180,8 @@ async function handleInteraction(interaction) {
   const currentSettings = settingsStore.get(key);
 
   if (interaction.commandName === 'ai_chat_model') {
-    if (backend === 'codex') {
-      await interaction.reply({ content: 'このBotはCodexのモデルを使用しています。', flags: MessageFlags.Ephemeral });
-      return;
-    }
     const model = interaction.options.getString('name', true);
-    if (!MODEL_CHOICES.some((choice) => choice.value === model)) {
+    if (!modelChoices.some((choice) => choice.value === model)) {
       await interaction.reply({
         content: 'そのモデルは選択できません',
         flags: MessageFlags.Ephemeral,
@@ -191,9 +189,10 @@ async function handleInteraction(interaction) {
       return;
     }
 
-    settingsStore.update(key, { model });
+    settingsStore.update(key, backend === 'codex' ? { codexModel: model } : { model });
+    const modelName = modelChoices.find((choice) => choice.value === model).name;
     await interaction.reply({
-      content: `モデルを **${model}** に設定しました。次の質問から適用されます。`,
+      content: `モデルを **${modelName}** に設定しました。次の質問から適用されます。`,
       flags: MessageFlags.Ephemeral,
     });
     return;
@@ -229,7 +228,7 @@ async function handleInteraction(interaction) {
       content:
         `**現在の設定**\n` +
         `接続先: ${backend}\n` +
-        `モデル: ${backend === 'codex' ? process.env.CODEX_MODEL || 'Codex既定' : currentSettings.model}\n` +
+        `モデル: ${backend === 'codex' ? resolveCodexModel(currentSettings) || 'Codex既定' : currentSettings.model}\n` +
         `文脈モード: ${currentSettings.contextMode}\n` +
         `参照範囲: ${contextDescription}`,
       flags: MessageFlags.Ephemeral,
@@ -306,7 +305,7 @@ client.on('messageCreate', async (message) => {
 
     const reply = backend === 'codex' ? await createCodexResponse({
       client: await (codexClient ||= createCodexClient().catch((error) => { codexClient = null; throw error; })),
-      model: process.env.CODEX_MODEL,
+      model: resolveCodexModel(currentSettings),
       input,
       executeFetchUrl: fetchUrlContent,
       onUsage: recordUsage,

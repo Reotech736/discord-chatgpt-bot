@@ -18,6 +18,7 @@ test('未許可ユーザーはメッセージも設定コマンドも処理で�
     './src/settings': { SettingsStore: class { get() { assert.fail('設定へのアクセスは禁止'); } } },
     './src/discord-context': {}, './src/openai-responses': {}, './src/url-fetch': {},
     './src/codex-responses': {},
+    './src/codex-models': require('../src/codex-models'),
     './src/access-control': { AccessControl: class { allows() { return false; } } },
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../index'), 'utf8'), {
@@ -30,4 +31,77 @@ test('未許可ユーザーはメッセージも設定コマンドも処理で�
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(replies.length, 1);
   assert.equal(replies[0].flags, 64);
+});
+
+test('スラッシュコマンドのモデル選択が次の質問へ反映される', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-model-command-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const settingsModule = require('../src/settings');
+  const settings = new settingsModule.SettingsStore(path.join(directory, 'settings.json'));
+  const client = new EventEmitter();
+  client.login = () => {};
+  client.user = { id: 'bot', tag: 'test' };
+  let registered;
+  client.application = { commands: { set: async (commands) => { registered = commands; } } };
+  const requests = [];
+  const contexts = [];
+  const choices = [
+    { name: '既定', value: 'default' },
+    { name: 'Luna', value: 'gpt-6-luna' },
+    { name: 'Sol', value: 'gpt-6.2-sol' },
+  ];
+  const modules = {
+    dotenv: { config() {} },
+    'discord.js': { Client: function () { return client; }, GatewayIntentBits: {},
+      MessageFlags: { Ephemeral: 64 }, Partials: {} },
+    openai: function () { assert.fail('APIを呼び出してはいけません'); },
+    './src/settings': { ...settingsModule, SettingsStore: function () { return settings; } },
+    './src/discord-context': { ...require('../src/discord-context'), getRawUserMessage: (text) => text,
+      buildDiscordInput: async (message, options) => { contexts.push(options); return [{ role: 'user', content: '質問' }]; } },
+    './src/openai-responses': {}, './src/url-fetch': {},
+    './src/codex-responses': { createCodexClient: async () => ({}),
+      createCodexResponse: async (request) => { requests.push(request); return '回答'; } },
+    './src/codex-models': { getCodexModelChoices: () => choices,
+      resolveCodexModel: (value) => require('../src/codex-models').resolveCodexModel(value, { CODEX_MODEL: 'gpt-6-luna' }) },
+    './src/access-control': { AccessControl: class { allows(id) { return id === 'owner'; } } },
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../index'), 'utf8'), {
+    require: (name) => name === 'node:crypto' ? require(name) : modules[name],
+    process: { env: { DISCORD_TOKEN: 'test', CODEX_HOME: '/auth', CODEX_MODEL: 'gpt-6-luna' } },
+    console, setInterval, clearInterval,
+  });
+  client.emit('clientReady');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(registered.some((command) => command.name === 'ai_chat_model'));
+  assert.equal(registered.find((command) => command.name === 'ai_chat_model').options[0].choices, choices);
+  const replies = [];
+  async function command(name, model, channel) {
+    client.emit('interactionCreate', {
+      isChatInputCommand: () => true, user: { id: 'owner' }, guildId: 'guild-1',
+      commandName: name, channel, options: { getString: () => model, getBoolean: () => model },
+      reply: async (reply) => replies.push(reply),
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  async function question(guildId = 'guild-1', channel = {}, { mention = true, authorId = 'owner', bot = false } = {}) {
+    await client.listeners('messageCreate')[0]({
+      guildId, author: { id: authorId, bot }, content: '質問',
+      channel: { isDMBased: () => false, sendTyping: async () => {}, ...channel },
+      mentions: { users: new Set(mention ? ['bot'] : []) }, reply: async () => {},
+    });
+  }
+  await command('ai_chat_model', 'gpt-6.2-sol');
+  assert.equal(replies.at(-1).flags, 64);
+  await question();
+  assert.equal(requests.at(-1).model, 'gpt-6.2-sol');
+  await command('ai_chat_context_status');
+  assert.match(replies.at(-1).content, /gpt-6.2-sol/);
+  await question('guild-2');
+  assert.equal(requests.at(-1).model, 'gpt-6-luna');
+  await command('ai_chat_model', 'unsupported');
+  assert.match(replies.at(-1).content, /選択できません/);
+  assert.equal(settings.get('guild-1').codexModel, 'gpt-6.2-sol');
+  await command('ai_chat_model', 'default');
+  await question();
+  assert.equal(requests.at(-1).model, 'gpt-6-luna');
 });

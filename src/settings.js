@@ -22,6 +22,8 @@ function normalizeSettings(value) {
 
   return {
     model: ALLOWED_MODELS.has(source.model) ? source.model : DEFAULT_MODEL,
+    ...(typeof source.codexModel === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/.test(source.codexModel)
+      ? { codexModel: source.codexModel } : {}),
     contextMode: CONTEXT_MODES.has(source.contextMode)
       ? source.contextMode
       : legacyContextMode || DEFAULT_CONTEXT_MODE,
@@ -75,6 +77,7 @@ class SettingsStore {
     this.save();
     return { ...this.settings[key] };
   }
+
 }
 
 module.exports = {
