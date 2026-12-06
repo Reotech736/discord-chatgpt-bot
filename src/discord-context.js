@@ -3,6 +3,8 @@ const RECENT_CONTEXT_FETCH_LIMIT = 50;
 const RECENT_CONTEXT_MAX_AGE_MINUTES = 30;
 const MAX_CONTEXT_CHARACTERS = 12_000;
 const MAX_REPLY_DEPTH = 10;
+const THREAD_CONTEXT_LIMIT = 100;
+const THREAD_MAX_CONTEXT_CHARACTERS = 60_000;
 
 function getRawUserMessage(content, botUserId) {
   return content.replace(new RegExp(`<@!?${botUserId}>`, 'g'), '').trim();
@@ -61,20 +63,24 @@ async function fetchReplyChain(message) {
   return messages.reverse();
 }
 
-async function fetchRecentMessages(message) {
+async function fetchRecentMessages(message, {
+  limit = RECENT_CONTEXT_LIMIT,
+  fetchLimit = RECENT_CONTEXT_FETCH_LIMIT,
+  maxAgeMinutes = RECENT_CONTEXT_MAX_AGE_MINUTES,
+} = {}) {
   if (!message.channel.messages?.fetch) return [];
 
   try {
     const collection = await message.channel.messages.fetch({
-      limit: RECENT_CONTEXT_FETCH_LIMIT,
+      limit: fetchLimit,
       before: message.id,
     });
-    const cutoff = Date.now() - RECENT_CONTEXT_MAX_AGE_MINUTES * 60_000;
+    const cutoff = maxAgeMinutes === null ? -Infinity : Date.now() - maxAgeMinutes * 60_000;
 
     return [...collection.values()]
       .filter((item) => item.createdTimestamp >= cutoff)
       .sort((left, right) => left.createdTimestamp - right.createdTimestamp)
-      .slice(-RECENT_CONTEXT_LIMIT);
+      .slice(-limit);
   } catch (error) {
     console.error('直近メッセージの取得に失敗しました:', error);
     return [];
@@ -90,7 +96,7 @@ function uniqueMessages(messages) {
   });
 }
 
-function buildTranscript(messages, botUserId) {
+function buildTranscript(messages, botUserId, maxCharacters = MAX_CONTEXT_CHARACTERS) {
   const formatted = messages
     .map((message) => formatMessage(message, botUserId))
     .filter(Boolean);
@@ -99,19 +105,32 @@ function buildTranscript(messages, botUserId) {
 
   for (let index = formatted.length - 1; index >= 0; index -= 1) {
     const entry = formatted[index];
-    if (usedCharacters + entry.length > MAX_CONTEXT_CHARACTERS) break;
+    const separatorLength = selected.length > 0 ? 2 : 0;
+    const availableCharacters = maxCharacters - usedCharacters - separatorLength;
+    if (entry.length > availableCharacters) {
+      if (selected.length === 0 && availableCharacters > 0) {
+        selected.unshift(entry.slice(0, availableCharacters));
+      }
+      break;
+    }
     selected.unshift(entry);
-    usedCharacters += entry.length;
+    usedCharacters += entry.length + separatorLength;
   }
 
   return selected.join('\n\n');
 }
 
 async function buildDiscordInput(message, { botUserId, contextMode }) {
-  const replyChain = await fetchReplyChain(message);
+  const replyChain = contextMode === 'thread' ? [] : await fetchReplyChain(message);
   let contextMessages = [];
 
-  if (contextMode === 'recent') {
+  if (contextMode === 'thread') {
+    contextMessages = await fetchRecentMessages(message, {
+      limit: THREAD_CONTEXT_LIMIT,
+      fetchLimit: THREAD_CONTEXT_LIMIT,
+      maxAgeMinutes: null,
+    });
+  } else if (contextMode === 'recent') {
     const recentMessages = await fetchRecentMessages(message);
     contextMessages = uniqueMessages([...recentMessages, ...replyChain]).sort(
       (left, right) => left.createdTimestamp - right.createdTimestamp,
@@ -122,7 +141,8 @@ async function buildDiscordInput(message, { botUserId, contextMode }) {
     contextMessages = [replyChain.at(-1)];
   }
 
-  const transcript = buildTranscript(contextMessages, botUserId);
+  const transcript = buildTranscript(contextMessages, botUserId,
+    contextMode === 'thread' ? THREAD_MAX_CONTEXT_CHARACTERS : MAX_CONTEXT_CHARACTERS);
   const rawUserMessage = getRawUserMessage(message.content || '', botUserId);
   const currentRequest = rawUserMessage || '返信先の内容を分かりやすく説明してください。';
   const speaker = getDisplayName(message).replace(/[\r\n]/g, ' ');
@@ -150,6 +170,8 @@ module.exports = {
   MAX_CONTEXT_CHARACTERS,
   RECENT_CONTEXT_LIMIT,
   RECENT_CONTEXT_MAX_AGE_MINUTES,
+  THREAD_CONTEXT_LIMIT,
+  THREAD_MAX_CONTEXT_CHARACTERS,
   buildDiscordInput,
   buildTranscript,
   fetchRecentMessages,

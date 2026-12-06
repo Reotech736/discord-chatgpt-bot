@@ -19,6 +19,7 @@ test('未許可ユーザーはメッセージも設定コマンドも処理で�
     './src/discord-context': {}, './src/openai-responses': {}, './src/url-fetch': {},
     './src/codex-responses': {},
     './src/codex-models': require('../src/codex-models'),
+    './src/forum-policy': require('../src/forum-policy'),
     './src/access-control': { AccessControl: class { allows() { return false; } } },
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../index'), 'utf8'), {
@@ -33,7 +34,7 @@ test('未許可ユーザーはメッセージも設定コマンドも処理で�
   assert.equal(replies[0].flags, 64);
 });
 
-test('スラッシュコマンドのモデル選択が次の質問へ反映される', async (t) => {
+test('モデル切替とスレッド別自動応答が次の質問へ反映される', async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'discord-model-command-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const settingsModule = require('../src/settings');
@@ -63,11 +64,12 @@ test('スラッシュコマンドのモデル選択が次の質問へ反映さ�
       createCodexResponse: async (request) => { requests.push(request); return '回答'; } },
     './src/codex-models': { getCodexModelChoices: () => choices,
       resolveCodexModel: (value) => require('../src/codex-models').resolveCodexModel(value, { CODEX_MODEL: 'gpt-6-luna' }) },
+    './src/forum-policy': require('../src/forum-policy'),
     './src/access-control': { AccessControl: class { allows(id) { return id === 'owner'; } } },
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('../index'), 'utf8'), {
     require: (name) => name === 'node:crypto' ? require(name) : modules[name],
-    process: { env: { DISCORD_TOKEN: 'test', CODEX_HOME: '/auth', CODEX_MODEL: 'gpt-6-luna' } },
+    process: { env: { DISCORD_TOKEN: 'test', CODEX_HOME: '/auth', CODEX_MODEL: 'gpt-6-luna', AUTO_REPLY_FORUM_IDS: '222222222222222222' } },
     console, setInterval, clearInterval,
   });
   client.emit('clientReady');
@@ -104,4 +106,31 @@ test('スラッシュコマンドのモデル選択が次の質問へ反映さ�
   await command('ai_chat_model', 'default');
   await question();
   assert.equal(requests.at(-1).model, 'gpt-6-luna');
+  const threadA = { id: 'thread-a', isThread: () => true, parentId: '222222222222222222' };
+  const threadB = { ...threadA, id: 'thread-b' };
+  let count = requests.length;
+  await question('guild-1', threadA, { mention: false });
+  assert.equal(requests.length, ++count);
+  assert.equal(contexts.at(-1).contextMode, 'thread');
+  await command('ai_chat_context_status', undefined, threadA);
+  assert.match(replies.at(-1).content, /直近100件・時間制限なし/);
+  assert.match(replies.at(-1).content, /自動応答: オン/);
+  await command('ai_chat_auto_reply', false, threadA);
+  await question('guild-1', threadA, { mention: false });
+  assert.equal(requests.length, count);
+  await question('guild-1', threadA);
+  assert.equal(requests.length, ++count);
+  assert.equal(contexts.at(-1).contextMode, 'thread');
+  await question('guild-1', threadB, { mention: false });
+  assert.equal(requests.length, ++count);
+  await question('guild-1', { ...threadA, parentId: 'another-forum' }, { mention: false });
+  await question('guild-1', {}, { mention: false });
+  await question('guild-1', threadB, { mention: false, authorId: 'other' });
+  await question('guild-1', threadB, { mention: false, bot: true });
+  assert.equal(requests.length, count);
+  await command('ai_chat_auto_reply', true, threadA);
+  await question('guild-1', threadA, { mention: false });
+  assert.equal(requests.length, ++count);
+  await command('ai_chat_auto_reply', false);
+  assert.match(replies.at(-1).content, /対象フォーラム内のスレッド/);
 });
